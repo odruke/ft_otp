@@ -26,6 +26,24 @@ def read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+_LOST_KEYS = (
+    "Every stored key file encrypted with the old secret, including this "
+    "one, is permanently unusable: store the key again with -g from your "
+    "own hexadecimal key file, because a stored key cannot be recovered "
+    "without that file."
+)
+
+
+def _usable_secret(path: Path) -> bytes | None:
+    """Return the valid Fernet key in .env, or None if it is unusable."""
+    try:
+        value = read_env_file(path).get(ENV_VAR)
+        Fernet(value)
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return None
+    return value.encode()
+
+
 def create_secret(path: Path) -> bytes:
     """Create .env with a new random key. Fails if the file already exists."""
     secret = Fernet.generate_key()
@@ -61,12 +79,64 @@ def check_secret(path: Path) -> bytes | None:
             "could decrypt your stored keys. Run chmod 600 on it, or run "
             "ft_otp --reset."
         )
-    try:
-        value = read_env_file(path).get(ENV_VAR)
-        Fernet(value)
-    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+    value = _usable_secret(path)
+    if value is None:
         raise SecretError(
             f"{path}: the secret file does not contain a usable secret, so "
             "no key can be stored or read with it. Run ft_otp --reset."
+        )
+    return value
+
+
+def load_secret(path: Path) -> bytes:
+    """Return the secret in .env for loading a stored key (spec 002).
+
+    Never returns None and never creates, changes or deletes .env.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise SecretError(
+            f"{path}: the secret file is missing, so the stored key cannot "
+            "be decrypted. Store the key again with ft_otp -g. " + _LOST_KEYS
         ) from None
-    return value.encode()
+    fallback = (
+        "As a fallback, if the original secret no longer exists, store the "
+        "key again with ft_otp -g. " + _LOST_KEYS
+    )
+    if stat.S_ISLNK(info.st_mode):
+        raise SecretError(
+            f"{path}: the secret file is a symbolic link, not a regular "
+            "file. Replace it with the regular file it points to, holding "
+            "the secret, with mode 0600. " + fallback
+        )
+    if stat.S_ISDIR(info.st_mode):
+        raise SecretError(
+            f"{path}: the secret file is a directory, not a regular file. "
+            "You must fix it manually. " + fallback
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise SecretError(
+            f"{path}: the secret file is not a regular file. You must "
+            "remove it and store the key again with ft_otp -g. " + _LOST_KEYS
+        )
+    mode = stat.S_IMODE(info.st_mode)
+    if mode != 0o600:
+        danger = ""
+        if mode & 0o077:
+            danger = (
+                ", so other users could read the secret and decrypt your "
+                "stored keys"
+            )
+        raise SecretError(
+            f"{path}: the secret file has mode {mode:04o}, not 0600"
+            f"{danger}. Run chmod 600 on it."
+        )
+    value = _usable_secret(path)
+    if value is None:
+        raise SecretError(
+            f"{path}: the secret file does not contain a usable secret, so "
+            "no key can be stored or read with it. Run ft_otp --reset. "
+            + _LOST_KEYS
+        )
+    return value

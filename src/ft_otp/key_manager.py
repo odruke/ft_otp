@@ -1,9 +1,12 @@
 """Key storage core (spec 001): validate, store and reset the encrypted key.
 
+Key loading (spec 002): read, decrypt and check a stored key file.
+
 UI-agnostic: never prints, prompts, exits or logs user messages. It returns
 values or raises the exceptions in ft_otp.errors.
 """
 
+import base64
 import os
 import stat
 import string
@@ -12,14 +15,16 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from ft_otp import secret
 from ft_otp.errors import (
+    DecryptionError,
     EraseError,
     InvalidKeyError,
     KeyExistsError,
     KeyFileNotFoundError,
+    UnsafePermissionsError,
     UnsupportedFileError,
     WriteError,
 )
@@ -28,6 +33,9 @@ MIN_HEX_LEN = 64
 MAX_HEX_LEN = 1024
 MAX_FILE_BYTES = MAX_HEX_LEN + 1  # 1024 hex digits plus one line break
 KEY_FILE_NAME = "ft_otp.key"
+MAX_STORED_KEY_BYTES = 781  # 780 = Fernet token of a 512-byte seed, +1
+MIN_SEED_BYTES = MIN_HEX_LEN // 2  # 32
+MAX_SEED_BYTES = MAX_HEX_LEN // 2  # 512
 
 
 @dataclass(frozen=True)
@@ -36,6 +44,25 @@ class PreparedKey:
 
     seed: bytes = field(repr=False)
     stored_key_exists: bool
+
+
+@dataclass(frozen=True)
+class LoadedKey:
+    """A decrypted, valid seed. repr never shows the seed."""
+
+    seed: bytes = field(repr=False)
+
+
+def _read_at_most(path: Path, size: int) -> bytes:
+    """Read at most size bytes, never following a symbolic link.
+
+    Read-only, one os.read call; raises OSError.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        return os.read(fd, size)
+    finally:
+        os.close(fd)
 
 
 class PathKind(Enum):
@@ -116,11 +143,7 @@ class KeyManager:
                 f"{path}: too large to contain a valid key."
             )
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                data = os.read(fd, MAX_FILE_BYTES + 1)
-            finally:
-                os.close(fd)
+            data = _read_at_most(path, MAX_FILE_BYTES + 1)
         except OSError:
             raise UnsupportedFileError(
                 f"{path}: cannot read a hexadecimal key from it."
@@ -184,6 +207,55 @@ class KeyManager:
         if key is None:
             key = secret.create_secret(self.secret_path)
         self._write_atomic(Fernet(key).encrypt(seed))
+
+    def load(self) -> LoadedKey:
+        """Decrypt the stored key file at key_path and return its seed.
+
+        The secret file is checked first. Nothing is created or changed.
+        """
+        secret_value = secret.load_secret(self.secret_path)
+        path = self.key_path
+        try:
+            info = os.lstat(path)  # a symbolic link, even broken, exists
+        except FileNotFoundError:
+            raise KeyFileNotFoundError(f"{path}: file not found.") from None
+        if not stat.S_ISREG(info.st_mode):  # checked before any open
+            raise UnsupportedFileError(f"{path}: not a regular file.")
+        mode = stat.S_IMODE(info.st_mode)  # all 12 bits: 4600 is wrong
+        if mode != 0o600:
+            danger = ""
+            if mode & 0o077:
+                danger = (
+                    ", so other users can read or change the encrypted "
+                    "stored key file"
+                )
+            raise UnsafePermissionsError(
+                f"{path}: the stored key file has mode {mode:04o}, not 0600"
+                f"{danger}. Run chmod 600 on it."
+            )
+        too_large = f"{path}: too large to be a stored key."
+        if info.st_size > MAX_STORED_KEY_BYTES:  # checked before any open
+            raise UnsupportedFileError(too_large)
+        try:
+            data = _read_at_most(path, MAX_STORED_KEY_BYTES + 1)
+        except OSError:
+            raise UnsupportedFileError(f"{path}: cannot be read.") from None
+        if len(data) > MAX_STORED_KEY_BYTES:  # grew after the size check
+            raise UnsupportedFileError(too_large)
+        try:  # exactly as read: Fernet's base64 would skip whitespace
+            canonical = base64.urlsafe_b64encode(
+                base64.urlsafe_b64decode(data)
+            )
+            if canonical != data:
+                raise InvalidToken
+            seed = Fernet(secret_value).decrypt(data)
+        except (InvalidToken, ValueError):  # binascii.Error is a ValueError
+            raise DecryptionError(
+                f"{path}: the stored key cannot be decrypted."
+            ) from None
+        if not MIN_SEED_BYTES <= len(seed) <= MAX_SEED_BYTES:
+            raise InvalidKeyError(f"{path}: the decrypted key is invalid.")
+        return LoadedKey(seed)
 
     def _write_atomic(self, data: bytes) -> None:
         """Write a temporary file (mode 0600) next to key_path, then swap it.

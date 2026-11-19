@@ -35,3 +35,11 @@ class WriteError(KeyManagerError):
 
 class EraseError(KeyManagerError):
     """A file could not be erased during a reset."""
+
+
+class UnsafePermissionsError(KeyManagerError):
+    """The stored key file has unsafe permissions (mode is not 0600)."""
+
+
+class DecryptionError(KeyManagerError):
+    """The stored key cannot be decrypted with the current secret."""
