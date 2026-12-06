@@ -636,3 +636,28 @@ def test_without_a_key_the_timer_shows_no_code(application, seed_path) -> None:
 def test_run_returns_when_the_window_is_closed(application, stored_key) -> None:
     QTimer.singleShot(0, application.closeAllWindows)
     assert gui.run() == 0
+
+
+# --- application identity: name, desktop file and icon ---
+
+
+def test_identify_sets_the_desktop_file_name_and_icon(application) -> None:
+    saved = (
+        application.applicationName(),
+        application.desktopFileName(),
+        application.windowIcon(),
+    )
+    try:
+        gui.identify(application)
+        assert application.applicationName() == gui.APP_ID
+        # Wayland app_id: GNOME matches it to ft_otp.desktop for the dock icon.
+        assert application.desktopFileName() == gui.APP_ID
+        assert not application.windowIcon().isNull()
+    finally:
+        application.setApplicationName(saved[0])
+        application.setDesktopFileName(saved[1])
+        application.setWindowIcon(saved[2])
+
+
+def test_the_icon_file_exists() -> None:
+    assert gui.ICON_PATH.is_file()
