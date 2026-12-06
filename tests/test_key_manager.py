@@ -11,10 +11,12 @@ from conftest import VALID_HEX, fed_fifo, needs_non_root, write_hex
 from ft_otp import key_manager, secret
 from ft_otp.errors import (
     EraseError,
+    InvalidFile,
     InvalidKeyError,
     KeyExistsError,
     KeyFileNotFoundError,
     KeyManagerError,
+    SecretError,
     UnsupportedFileError,
     WriteError,
 )
@@ -200,10 +202,10 @@ def test_stored_key_exists_refuses_a_symbolic_link(
 # --- _write_atomic --------------------------------------------------------
 
 
-def test_write_atomic_creates_the_file_with_mode_0600(seed_path: Path) -> None:
+def test_write_atomic_creates_the_file_with_mode_0400(seed_path: Path) -> None:
     key_manager._write_atomic(b"data")
     assert seed_path.read_bytes() == b"data"
-    assert stat.S_IMODE(os.stat(seed_path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(seed_path).st_mode) == 0o400
 
 
 def test_write_atomic_replaces_and_leaves_no_temporary_file(
@@ -259,7 +261,8 @@ def test_save_seed_stores_the_encrypted_seed(
     assert seed not in stored and VALID_HEX.encode() not in stored
     assert not stored.endswith(b"\n")
     assert decrypt_stored(seed_path, env_path) == seed
-    assert stat.S_IMODE(os.stat(seed_path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(seed_path).st_mode) == 0o400
+    assert stat.S_IMODE(os.stat(env_path).st_mode) == 0o400
 
 
 def test_save_seed_creates_the_secret_on_first_write(env_path: Path) -> None:
@@ -299,7 +302,7 @@ def test_save_seed_unusable_secret_changes_nothing(
     seed_path: Path, env_path: Path
 ) -> None:
     env_path.write_text("garbage\n")
-    env_path.chmod(0o600)
+    env_path.chmod(0o400)
     with pytest.raises(KeyManagerError):
         key_manager.save_seed(bytes.fromhex(VALID_HEX))
     assert not seed_path.exists()
@@ -393,3 +396,168 @@ def test_reset_failure_on_one_file_does_not_stop_the_other(
     assert "Permission denied" in str(key_result.error)
     assert env_result.outcome is ResetOutcome.ERASED
     assert seed_path.exists()
+
+
+# --- get_seed: decrypting a stored key file ---------------------------------
+
+SEED = bytes.fromhex(VALID_HEX)
+
+
+def rewrite(path: Path, data: bytes, mode: int = 0o400) -> None:
+    """Replace a (possibly read-only) file's content, then set its mode."""
+    if path.exists():
+        path.chmod(0o600)
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+@pytest.fixture
+def stored(seed_path: Path) -> Path:
+    key_manager.save_seed(SEED)
+    return seed_path
+
+
+def test_get_seed_returns_the_stored_seed(stored: Path) -> None:
+    assert key_manager.get_seed(stored) == SEED
+
+
+@pytest.mark.parametrize("hex_key", ["ab" * 32, "cd" * 512])
+def test_get_seed_round_trip_at_both_size_limits(
+    seed_path: Path, hex_key: str
+) -> None:
+    key_manager.save_seed(bytes.fromhex(hex_key))
+    assert key_manager.get_seed(seed_path) == bytes.fromhex(hex_key)
+    assert seed_path.stat().st_size <= key_manager.MAX_STORED_KEY_BYTES
+
+
+def test_the_largest_stored_key_is_exactly_the_limit(seed_path: Path) -> None:
+    key_manager.save_seed(b"x" * 512)
+    assert seed_path.stat().st_size == key_manager.MAX_STORED_KEY_BYTES == 780
+
+
+def test_get_seed_reads_any_path_and_name(stored: Path, tmp_path: Path) -> None:
+    other = tmp_path / "elsewhere" / "my.otp"
+    other.parent.mkdir()
+    rewrite(other, stored.read_bytes())
+    assert key_manager.get_seed(other) == SEED
+
+
+def test_get_seed_changes_nothing(stored: Path, env_path: Path) -> None:
+    before = [(p.read_bytes(), os.stat(p).st_mode) for p in (stored, env_path)]
+    key_manager.get_seed(stored)
+    after = [(p.read_bytes(), os.stat(p).st_mode) for p in (stored, env_path)]
+    assert after == before
+
+
+def not_valid(path: Path, cause: str) -> str:
+    """Regex for the single 'not a valid key file (<cause>)' message."""
+    import re
+
+    return f"^{re.escape(str(path))}: not a valid key file \\(.*{cause}.*\\)\\.$"
+
+
+def test_get_seed_missing_file(stored: Path, tmp_path: Path) -> None:
+    path = tmp_path / "missing.key"
+    with pytest.raises(InvalidFile, match=not_valid(path, "does not exist")):
+        key_manager.get_seed(path)
+
+
+def test_get_seed_refuses_a_symbolic_link(stored: Path, tmp_path: Path) -> None:
+    link = tmp_path / "link.key"
+    link.symlink_to(stored)  # even to a valid stored key
+    with pytest.raises(InvalidFile, match=not_valid(link, "symbolic link")):
+        key_manager.get_seed(link)
+
+
+def test_get_seed_refuses_a_directory(stored: Path, tmp_path: Path) -> None:
+    folder = tmp_path / "dir.key"
+    folder.mkdir()
+    with pytest.raises(InvalidFile, match=not_valid(folder, "is a directory")):
+        key_manager.get_seed(folder)
+
+
+def test_get_seed_refuses_a_named_pipe(stored: Path, tmp_path: Path) -> None:
+    with fed_fifo(tmp_path / "pipe.key", stored.read_text(), 0o400) as fifo:
+        with pytest.raises(InvalidFile, match=not_valid(fifo, "not a regular")):
+            key_manager.get_seed(fifo)
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o644, 0o440, 0o404, 0o200])
+def test_get_seed_refuses_any_mode_but_0400(stored: Path, mode: int) -> None:
+    stored.chmod(mode)
+    with pytest.raises(InvalidFile, match=not_valid(stored, f"mode {mode:04o}")):
+        key_manager.get_seed(stored)
+
+
+def test_get_seed_refuses_a_file_too_large(stored: Path) -> None:
+    rewrite(stored, b"A" * 781)  # one byte over the limit
+    with pytest.raises(InvalidFile, match=not_valid(stored, "too large")):
+        key_manager.get_seed(stored)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda token: token + b"\n",  # whitespace Fernet would ignore
+        lambda token: b" " + token,
+        lambda token: token[:40] + b"*" + token[40:],  # stray character
+        lambda token: token[:-5] + (b"A" if token[-5:-4] != b"A" else b"B")
+        + token[-4:],  # one changed character
+        lambda token: token[:-10],  # truncated
+        lambda token: b"",  # empty
+        lambda token: b"not a token at all",
+        lambda token: VALID_HEX.encode(),  # the seed in clear text
+    ],
+)
+def test_get_seed_refuses_a_modified_file(stored: Path, change) -> None:
+    rewrite(stored, change(stored.read_bytes()))
+    with pytest.raises(InvalidFile, match=not_valid(stored, "cannot be decrypted")):
+        key_manager.get_seed(stored)
+
+
+def test_get_seed_refuses_a_key_from_another_secret(
+    stored: Path, env_path: Path
+) -> None:
+    rewrite(stored, Fernet(Fernet.generate_key()).encrypt(SEED))
+    with pytest.raises(InvalidFile, match=not_valid(stored, "cannot be decrypted")):
+        key_manager.get_seed(stored)
+
+
+@pytest.mark.parametrize("size", [0, 31, 513])
+def test_get_seed_refuses_a_decrypted_seed_of_the_wrong_size(
+    stored: Path, env_path: Path, size: int
+) -> None:
+    rewrite(stored, Fernet(secret.load_secret()).encrypt(b"x" * size))
+    with pytest.raises(InvalidFile, match=not_valid(stored, "valid seed")):
+        key_manager.get_seed(stored)
+
+
+def test_get_seed_missing_secret_is_never_created(
+    stored: Path, env_path: Path
+) -> None:
+    env_path.unlink()
+    with pytest.raises(SecretError, match="secret file is missing"):
+        key_manager.get_seed(stored)
+    assert not os.path.lexists(env_path)
+
+
+def test_get_seed_checks_the_secret_before_the_key_file(
+    env_path: Path, tmp_path: Path
+) -> None:
+    with pytest.raises(SecretError):  # not "does not exist" for the key file
+        key_manager.get_seed(tmp_path / "missing.key")
+
+
+def test_get_seed_refuses_a_secret_that_is_not_read_only(
+    stored: Path, env_path: Path
+) -> None:
+    env_path.chmod(0o600)
+    with pytest.raises(SecretError, match="the secret has mode 0600"):
+        key_manager.get_seed(stored)
+
+
+def test_get_seed_errors_never_contain_the_seed(stored: Path) -> None:
+    stored.chmod(0o644)
+    with pytest.raises(InvalidFile) as excinfo:
+        key_manager.get_seed(stored)
+    assert VALID_HEX not in str(excinfo.value)

@@ -692,6 +692,8 @@ Recuerda: la biblioteca `cryptography` no está en `.venv/` ni en `requirements.
 
 ## 9. Dónde vive la clave de cifrado: tu diseño con `.env`
 
+> **Actualización (2026-12-06):** esta lección usa `0600`, que era el diseño cuando se escribió. Ahora el proyecto exige permisos **`0400`** (solo lectura para el propietario) tanto en `.env` como en `ft_otp.key`: el programa los crea así y rechaza cualquier otro modo, porque solo un fichero creado por ft_otp tiene ese modo. Donde leas `0600` o `chmod 600`, en el proyecto actual es `0400` y `chmod 400`. Crear el fichero con `0o400` funciona: el descriptor que devuelve `os.open` sigue pudiendo escribir, porque los permisos solo se comprueban al abrir.
+
 ### 9.1. El problema de fondo
 
 Cifrar `ft_otp.key` solo traslada el problema: ahora hay que guardar **la clave de cifrado** en algún sitio, y el programa debe poder leerla sin preguntar nada, porque el subject usa `./ft_otp -k ft_otp.key` de forma no interactiva.

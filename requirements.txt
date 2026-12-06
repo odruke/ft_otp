@@ -1,11 +1,11 @@
-autocommand==2.2.2
 cffi==2.1.1
 cryptography==50.0.2
 iniconfig==2.3.1
-oathtool==2.4.0
 packaging==26.3
-path==17.1.1
 pluggy==1.7.0
 pycparser==3.12
 Pygments==2.21.0
+PySide6_Essentials==6.12.1
 pytest==9.2.0
+segno==1.6.6
+shiboken6==6.12.1

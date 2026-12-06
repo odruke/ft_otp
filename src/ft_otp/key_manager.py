@@ -1,3 +1,4 @@
+import base64
 import os
 import stat
 import string
@@ -6,11 +7,11 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 from ft_otp import secret
 from ft_otp.constants import PROJECT_ROOT
-from ft_otp.file_validation import validate_file
+from ft_otp.file_validation import PRIVATE_MODE, validate_file
 from ft_otp.errors import (
     EraseError,
     InvalidFile,
@@ -31,6 +32,8 @@ KEY_FILE_INVALID = "{path}: the key file {cause}."
 KEY_FILE_TOO_LARGE = (
     "{path}: the key file is too large (more than {limit} bytes)."
 )
+MAX_STORED_KEY_BYTES = 780  # Fernet token of a 512-byte seed (the largest)
+STORED_KEY_INVALID = "{path}: not a valid key file ({cause})."
 
 def _stored_key_exists(key_path: Path) -> bool:
     """True if the stored key file exists. Its content is never read."""
@@ -82,7 +85,7 @@ def _parse_hex(text: str) -> bytes:
     return bytes.fromhex(text)
 
 def _write_atomic(data: bytes, path: Path = SEED_PATH) -> None:
-    """Write a temporary file (mode 0600) next to path, then swap it.
+    """Write a temporary file next to path, make it 0400, then swap it.
 
     At any moment path holds the complete old or the complete new
     content; on any failure the temporary file is removed.
@@ -97,6 +100,7 @@ def _write_atomic(data: bytes, path: Path = SEED_PATH) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+            os.fchmod(f.fileno(), PRIVATE_MODE)  # read-only for the owner
         os.replace(tmp, path)
     except BaseException as e:
         if tmp is not None and os.path.lexists(tmp):
@@ -143,6 +147,39 @@ def save_seed(seed: bytes, replace: bool = False) -> None:
     secret_key = secret.load_secret()      # creates .env the first time
     _write_atomic(Fernet(secret_key).encrypt(seed))
 
+
+
+def get_seed(path: Path) -> bytes:
+    """Decrypt the stored key file at path and return the seed.
+
+    Nothing is created or changed. A missing or unusable .env raises
+    SecretError; any problem with the key file raises InvalidFile
+    "not a valid key file (<reason>)".
+    """
+    secret_key = secret.load_secret(create=False)
+    validate_file(path, STORED_KEY_INVALID)  # exists, regular, mode 0400
+
+    def invalid(cause: str) -> InvalidFile:
+        return InvalidFile(STORED_KEY_INVALID.format(path=path, cause=cause))
+
+    try:
+        with open(path, "rb") as f:
+            token = f.read(MAX_STORED_KEY_BYTES + 1)
+    except OSError as e:
+        raise invalid(f"cannot be read: {e.strerror}") from None
+    if len(token) > MAX_STORED_KEY_BYTES:
+        raise invalid("too large")
+    try:
+        # Fernet silently skips whitespace and stray characters: require the
+        # exact token, so a modified file is never accepted.
+        if base64.urlsafe_b64encode(base64.urlsafe_b64decode(token)) != token:
+            raise ValueError
+        seed = Fernet(secret_key).decrypt(token)
+    except (InvalidToken, ValueError):
+        raise invalid("cannot be decrypted with the current secret") from None
+    if not MIN_HEX_LEN // 2 <= len(seed) <= MAX_HEX_LEN // 2:
+        raise invalid("does not hold a valid seed")
+    return seed
 
 class PathKind(Enum):
     """What a reset finds at a path."""

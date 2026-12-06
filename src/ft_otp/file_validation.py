@@ -11,16 +11,20 @@ NOT_REGULAR = (
     "so it will be also erased."
 )
 
+PRIVATE_MODE = 0o400  # read-only for the owner, no access for anyone else
+
+
 def validate_file(path: Path, err_msg: str, *, private: bool = True) -> None:
     """Raise InvalidFile unless path is a regular file (not a link).
 
-    With private=True (the default) group and other users must also have
-    no access at all.
+    With private=True (the default) its mode must also be exactly 0400:
+    read-only for the owner, no access at all for group and others.
+    err_msg is a template with {path} and {cause}.
     """
     try:
         info = os.lstat(path)
-    except FileNotFoundError as e:
-        raise InvalidFile(e)
+    except FileNotFoundError:
+        raise InvalidFile(err_msg.format(path=path, cause="does not exist"))
 
     if stat.S_ISLNK(info.st_mode):
         raise InvalidFile(
@@ -34,7 +38,12 @@ def validate_file(path: Path, err_msg: str, *, private: bool = True) -> None:
         raise InvalidFile(
             err_msg.format(path=path, cause="is not a regular file")
         )
-    if private and stat.S_IMODE(info.st_mode) & 0o077:
+    mode = stat.S_IMODE(info.st_mode)
+    if private and mode != PRIVATE_MODE:
         raise InvalidFile(
-            err_msg.format(path=path, cause="can be accessed by other users")
+            err_msg.format(
+                path=path,
+                cause=f"has mode {mode:04o}, it must be read-only for its "
+                f"owner ({PRIVATE_MODE:04o})",
             )
+        )

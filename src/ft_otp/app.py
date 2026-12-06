@@ -2,15 +2,17 @@
 
 import curses
 import logging
+import os
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
 from ft_otp.cli import parse_arguments
 from ft_otp.constants import ERASE, PROJECT_ROOT, REPLACE, YES
 from ft_otp.errors import KeyManagerError
-from ft_otp import key_manager
+from ft_otp import key_manager, totp
 from ft_otp.key_manager import (
     SEED_FILE_NAME,
     SEED_PATH,
@@ -26,6 +28,10 @@ SECRET_FILE_NAME = ".env"
 MENU_TOO_SMALL = (
     "The terminal is too small to show the menu; nothing was changed. "
     "Enlarge the window and try again."
+)
+NO_DISPLAY = (
+    "The graphical interface needs a display (DISPLAY or WAYLAND_DISPLAY "
+    "is not set), aborting."
 )
 
 
@@ -62,6 +68,18 @@ def store_key(hex_file: Path) -> int:
         logger.error(MENU_TOO_SMALL)
         return 1
     logger.info(f"Key stored in {SEED_PATH}.")
+    return 0
+
+
+def show_otp(key_file: Path) -> int:
+    """-k FILE: decrypt the stored key file and print the one-time password."""
+    try:
+        seed = key_manager.get_seed(key_file)
+    except KeyManagerError as e:
+        logger.error(e)
+        return 1
+    otp = totp.totp(seed, time.time())  # the CLI reads the clock, not the core
+    logger.info(otp)  # stdout: the 6 digits only, never the seed
     return 0
 
 
@@ -121,6 +139,20 @@ def reset() -> int:
     return 1 if failed else 0
 
 
+def show_gui() -> int:
+    """-i: open the graphical interface, which loads the key file itself."""
+    # Without a display Qt aborts the whole process instead of raising.
+    if not any(
+        os.environ.get(name)
+        for name in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM")
+    ):
+        logger.error(NO_DISPLAY)
+        return 1
+    from ft_otp import gui  # imported here: Qt is only loaded for -i
+
+    return gui.run()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run ft_otp and return the process exit code."""
     options = parse_arguments(argv)
@@ -130,6 +162,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_tests()
     if options.key_to_store:
         return store_key(Path(options.key_to_store))
+    if options.interface:
+        return show_gui()
+    if options.key_file:
+        return show_otp(Path(options.key_file))
     if options.reset:
         return reset()
     return 0

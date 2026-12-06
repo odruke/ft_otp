@@ -9,10 +9,10 @@ from cryptography.fernet import Fernet
 
 from conftest import fed_fifo, needs_non_root
 from ft_otp import secret
-from ft_otp.errors import InvalidFile, KeyManagerError, SecretError
+from ft_otp.errors import KeyManagerError, SecretError
 
 
-def write_env(path: Path, text: str, mode: int = 0o600) -> None:
+def write_env(path: Path, text: str, mode: int = 0o400) -> None:
     path.write_text(text)
     path.chmod(mode)
 
@@ -21,7 +21,7 @@ def test_creates_the_secret_the_first_time(env_path: Path) -> None:
     value = secret.load_secret()
     Fernet(value)  # a usable Fernet key
     assert env_path.read_text() == f"{secret.ENV_VAR}={value.decode()}\n"
-    assert stat.S_IMODE(os.stat(env_path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(env_path).st_mode) == 0o400
 
 
 def test_reuses_an_existing_secret(env_path: Path) -> None:
@@ -56,46 +56,58 @@ def test_refuses_an_unusable_secret(env_path: Path, content: str) -> None:
 
 def test_refuses_a_secret_that_is_not_utf8(env_path: Path) -> None:
     env_path.write_bytes(b"\xff\xfe")
-    env_path.chmod(0o600)
+    env_path.chmod(0o400)
     with pytest.raises(SecretError, match="does not contain a usable secret"):
         secret.load_secret()
 
 
-@pytest.mark.parametrize("mode", [0o644, 0o640, 0o604, 0o660, 0o606])
-def test_refuses_a_secret_other_users_can_access(
+@pytest.mark.parametrize("mode", [0o600, 0o644, 0o640, 0o604, 0o444, 0o200])
+def test_refuses_a_secret_that_is_not_read_only_for_its_owner(
     env_path: Path, mode: int
 ) -> None:
     write_env(env_path, f"{secret.ENV_VAR}={Fernet.generate_key().decode()}\n")
     env_path.chmod(mode)
-    with pytest.raises(InvalidFile, match="can be accessed by other users"):
+    with pytest.raises(SecretError, match="must be read-only for its owner"):
         secret.load_secret()
+
+
+def test_without_create_a_missing_secret_is_an_error(env_path: Path) -> None:
+    with pytest.raises(SecretError, match="secret file is missing"):
+        secret.load_secret(create=False)
+    assert not os.path.lexists(env_path)  # never created when reading
+
+
+def test_without_create_an_existing_secret_is_returned(env_path: Path) -> None:
+    key = Fernet.generate_key().decode()
+    write_env(env_path, f"{secret.ENV_VAR}={key}\n")
+    assert secret.load_secret(create=False) == key.encode()
 
 
 def test_refuses_a_symbolic_link(env_path: Path, tmp_path: Path) -> None:
     target = tmp_path / "real.env"
     write_env(target, f"{secret.ENV_VAR}={Fernet.generate_key().decode()}\n")
     env_path.symlink_to(target)
-    with pytest.raises(InvalidFile, match="symbolic link"):
+    with pytest.raises(SecretError, match="symbolic link"):
         secret.load_secret()
 
 
 def test_refuses_a_broken_symbolic_link(env_path: Path, tmp_path: Path) -> None:
     env_path.symlink_to(tmp_path / "missing")
-    with pytest.raises(InvalidFile, match="symbolic link"):
+    with pytest.raises(SecretError, match="symbolic link"):
         secret.load_secret()
     assert not (tmp_path / "missing").exists()  # nothing created through it
 
 
 def test_refuses_a_directory(env_path: Path) -> None:
     env_path.mkdir()
-    with pytest.raises(InvalidFile, match="is a directory"):
+    with pytest.raises(SecretError, match="is a directory"):
         secret.load_secret()
 
 
 def test_refuses_a_named_pipe(env_path: Path) -> None:
     key = Fernet.generate_key().decode()
     with fed_fifo(env_path, f"{secret.ENV_VAR}={key}\n"):
-        with pytest.raises(InvalidFile, match="not a regular file"):
+        with pytest.raises(SecretError, match="not a regular file"):
             secret.load_secret()
 
 

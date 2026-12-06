@@ -53,7 +53,22 @@ def test_key_alone() -> None:
 
 
 def test_interface_alone() -> None:
-    assert parse_arguments(["-i"]).interface
+    options = parse_arguments(["-i"])
+    assert options.interface
+    assert options.key_file is None
+
+
+def test_key_without_interface() -> None:
+    assert not parse_arguments(["-k", "ft_otp.key"]).interface
+
+
+@pytest.mark.parametrize(
+    "argv", [["-k", "ft_otp.key", "-i"], ["-g", "key.hex", "-i"], ["-t", "-i"]]
+)
+def test_interface_is_an_action_of_its_own(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        parse_arguments(argv)
+    assert excinfo.value.code == 2
 
 
 def test_run_tests_alone() -> None:
