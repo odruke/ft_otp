@@ -692,6 +692,8 @@ Recuerda: la biblioteca `cryptography` no está en `.venv/` ni en `requirements.
 
 ## 9. Dónde vive la clave de cifrado: tu diseño con `.env`
 
+> **Actualización (2026-12-06):** esta lección usa `0600`, que era el diseño cuando se escribió. Ahora el proyecto exige permisos **`0400`** (solo lectura para el propietario) tanto en `.env` como en `ft_otp.key`: el programa los crea así y rechaza cualquier otro modo, porque solo un fichero creado por ft_otp tiene ese modo. Donde leas `0600` o `chmod 600`, en el proyecto actual es `0400` y `chmod 400`. Crear el fichero con `0o400` funciona: el descriptor que devuelve `os.open` sigue pudiendo escribir, porque los permisos solo se comprueban al abrir.
+
 ### 9.1. El problema de fondo
 
 Cifrar `ft_otp.key` solo traslada el problema: ahora hay que guardar **la clave de cifrado** en algún sitio, y el programa debe poder leerla sin preguntar nada, porque el subject usa `./ft_otp -k ft_otp.key` de forma no interactiva.
@@ -779,7 +781,7 @@ Qué observar:
 
 1. **El `.env` nunca se sobrescribe una vez creado.** Si se genera un secreto nuevo, todos los `ft_otp.key` existentes quedan **imposibles de descifrar** para siempre (eso es precisamente lo que garantiza el cifrado). `O_EXCL` lo hace cumplir.
 2. **El `.env` debe estar en `.gitignore`.** Ahora mismo `.gitignore` ignora `ft_otp.key` pero **no** `.env` (verificado). Tienes que añadirlo. Y recuerda que el subject se entrega en un repositorio Git: ni el `.env` ni un `ft_otp.key` real deben entregarse.
-3. **Decide dónde se busca el `.env`**: relativo al directorio actual (`Path.cwd()`) o a `PROJECT_ROOT` (`src/ft_otp/constants.py`). Si el usuario ejecuta `./ft_otp -k` desde otra carpeta, el resultado cambia. Lo mismo para dónde se escribe `ft_otp.key`.
+3. **Decide dónde se busca el `.env`**: relativo al directorio actual (`Path.cwd()`) o a `PROJECT_ROOT` (`src/ft_otp/constants.py`). Si el usuario ejecuta `./ft_otp -k` desde otra carpeta, el resultado cambia. Lo mismo para dónde se escribe `ft_otp.key`. *(Decidido el 2026-12-06: los dos ficheros van en `PROJECT_ROOT`, se ejecute desde donde se ejecute: `key_manager.SEED_PATH` y `secret.ENV_PATH`.)*
 
 ### 9.6. Modelo de amenazas: qué protege y qué no
 
@@ -1235,7 +1237,7 @@ Al comparar con tu diagrama actual (`docs/project diagram.png`), tres cosas que 
 1. **Frase de paso → semilla**: codificación directa (`passphrase.encode().hex()`, exige ≥ 32 bytes, reversible) o KDF (`pbkdf2_hmac`/`scrypt` con `dklen=32`). Sección 10.
 2. **Sal** (solo si eliges KDF): aleatoria y guardada junto a la semilla (reproducible solo con la sal), aleatoria y descartada (la frase no regenera la semilla; el QR la transporta) o fija (reproducible en cualquier sitio, pero más débil). Y el factor de trabajo. Sección 11.
 3. **Algoritmo de cifrado**: Fernet o AES-GCM, y cómo añadir `cryptography` a las dependencias. Sección 8.
-4. **Ubicación** del `.env` y de `ft_otp.key`: directorio actual o `PROJECT_ROOT`. Sección 9.5.
+4. **Ubicación** del `.env` y de `ft_otp.key`: directorio actual o `PROJECT_ROOT`. Sección 9.5. *(Decidido: `PROJECT_ROOT`.)*
 5. **Parser del `.env`**: propio o `python-dotenv`. Sección 9.4.
 6. **Validación de la entrada**: si haces `.strip()` del contenido del fichero, y si pones un máximo de longitud. Sección 2.3.
 7. **Biblioteca de QR** (`segno`, `qrcode`...). Sección 7.4.

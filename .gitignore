@@ -1,4 +1,6 @@
 .venv/
+.env
+*.hex
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -8,3 +10,11 @@ dist/
 
 # Encrypted key produced by `ft_otp -g`
 ft_otp.key
+
+# Assistant notes (kept local)
+MEMORY.md
+CLAUDE.md
+
+# SDD documents (kept local)
+specs/
+docs/constitution.md
