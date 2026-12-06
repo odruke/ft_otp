@@ -4,6 +4,10 @@ PYTHON   := $(VENV)/bin/python
 REQS     := requirements.txt
 # Marker file: rebuilt (pip install re-run) whenever requirements.txt changes.
 STAMP    := $(VENV)/.installed
+# Desktop entry (opt-in, `make desktop`): GNOME on Wayland takes the dock icon
+# from the desktop file named after the app_id (gui.APP_ID). Outside the repo.
+DESKTOP  := $(HOME)/.local/share/applications/$(NAME).desktop
+ICON     := $(CURDIR)/src/ft_otp/assets/$(NAME).svg
 
 all: $(STAMP)
 	@chmod +x $(NAME)
@@ -27,6 +31,28 @@ $(STAMP): $(REQS) | $(PYTHON)
 test: all
 	$(PYTHON) -m pytest
 
+# Exec uses the venv's Python: a desktop launch does not activate the venv.
+# Paths are quoted in Exec (the project path may contain spaces); Icon takes
+# the raw path. Remove the entry with `make undesktop`.
+desktop: all
+	@mkdir -p "$(dir $(DESKTOP))"
+	@printf '%s\n' \
+		'[Desktop Entry]' \
+		'Type=Application' \
+		'Name=$(NAME)' \
+		'Comment=TOTP generator' \
+		'Exec="$(abspath $(PYTHON))" "$(CURDIR)/$(NAME)" -i' \
+		'Icon=$(ICON)' \
+		'Terminal=false' \
+		'StartupWMClass=$(NAME)' \
+		'Categories=Utility;' > "$(DESKTOP)"
+	@if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$(DESKTOP)"; fi
+	@if command -v update-desktop-database >/dev/null; then update-desktop-database "$(dir $(DESKTOP))"; fi
+	@echo "Installed $(DESKTOP)"
+
+undesktop:
+	rm -f "$(DESKTOP)"
+
 clean:
 	find . -path ./$(VENV) -prune -o -name __pycache__ -type d -exec rm -rf {} +
 	rm -rf .pytest_cache
@@ -38,4 +64,4 @@ fclean: clean
 re: fclean
 	$(MAKE) all
 
-.PHONY: all shell test clean fclean re
+.PHONY: all shell test desktop undesktop clean fclean re

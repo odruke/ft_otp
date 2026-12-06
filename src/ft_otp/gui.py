@@ -16,7 +16,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 import segno
-from PySide6.QtGui import QFont, QPixmap
+from PySide6.QtGui import QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -37,6 +37,10 @@ from ft_otp.errors import KeyManagerError, SecretError
 from ft_otp.key_manager import PathKind, ResetOutcome, ResetResult
 
 WINDOW_TITLE = "ft_otp"
+# Application name and Wayland app_id: GNOME shows the icon of the desktop
+# file with this name (make desktop installs ft_otp.desktop).
+APP_ID = "ft_otp"
+ICON_PATH = Path(__file__).resolve().parent / "assets" / "ft_otp.svg"
 WINDOW_SIZE = (600, 760)  # width, height in pixels
 OTP_FONT_SIZE = 48  # points
 NO_OTP = "––––––"  # shown while no key is loaded
@@ -356,9 +360,20 @@ def _user_message(error: KeyManagerError) -> str:
     return SECRET_UNUSABLE
 
 
+def identify(application: QApplication) -> None:
+    """Name the application and give it its icon. The icon is used directly
+    on X11 and in dialogs; on Wayland the dock takes it from the desktop file
+    named after the app_id (APP_ID.desktop), so the dock shows a generic
+    icon until `make desktop` installs that file."""
+    application.setApplicationName(APP_ID)
+    application.setDesktopFileName(APP_ID)
+    application.setWindowIcon(QIcon(str(ICON_PATH)))
+
+
 def run() -> int:
     """Show the main window until it is closed; return Qt's exit code."""
     application = QApplication.instance() or QApplication([])
+    identify(application)
     window = MainWindow()
     window.show()
     return application.exec()
