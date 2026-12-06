@@ -1,332 +1,323 @@
-"""Tests for the CLI wiring in app.py (spec 001, tasks T8 and T9).
+"""Tests for the CLI layer: -g (store_key), --reset and main's dispatch.
 
-The menus and the terminal check are stubbed: curses is only checked manually.
+Menus are replaced by fakes; the real curses menu is checked manually.
 """
 
 import curses
-import logging
-import os
-from collections.abc import Iterator
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
 
+from conftest import VALID_HEX, write_hex
 from ft_otp import app
 from ft_otp.constants import CANCEL, ERASE, KEEP, NO, REPLACE, YES
-from ft_otp.secret import check_secret, create_secret
+from ft_otp.errors import NotInteractive
+from ft_otp.key_manager import PathKind
 
-HEX_64 = "0123456789abcdef" * 4
-SEED = bytes.fromhex(HEX_64)
-
-
-@pytest.fixture(autouse=True)
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """Run every test in tmp_path, with the secret file in tmp_path too."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(app, "PROJECT_ROOT", tmp_path)
-    root = logging.getLogger()
-    saved = (root.handlers[:], root.level)
-    yield tmp_path
-    root.handlers[:] = saved[0]
-    root.setLevel(saved[1])
+pytestmark = pytest.mark.usefixtures("cli_logging")
 
 
-def stub(
-    monkeypatch: pytest.MonkeyPatch, interactive: bool, choices: list[str] | None = None
-) -> list[tuple[str, str]]:
-    """Stub the terminal check and the menus; return the menus that were shown."""
-    shown: list[tuple[str, str]] = []
-    answers = list(choices or [])
+def answer(*choices: str) -> Callable[..., str]:
+    """A fake run_menu that returns the given choices in order."""
+    queue = list(choices)
+    asked: list[str] = []
 
-    def run_menu(name: str, details: str = "") -> str:
-        shown.append((name, details))
-        return answers.pop(0)
+    def fake(name: str, details: str = "") -> str:
+        asked.append(name)
+        return queue.pop(0)
 
-    monkeypatch.setattr(app, "is_interactive", lambda: interactive)
-    monkeypatch.setattr(app, "run_menu", run_menu)
-    return shown
+    fake.asked = asked  # type: ignore[attr-defined]
+    return fake
 
 
-def key_file(tmp_path: Path, content: str = HEX_64 + "\n") -> Path:
-    path = tmp_path / "key.hex"
-    path.write_text(content)
-    return path
+def menu_must_not_run(name: str, details: str = "") -> str:
+    raise AssertionError(f"menu {name!r} shown")
 
 
-def stored_seed(tmp_path: Path) -> bytes:
-    secret = check_secret(tmp_path / ".env")
-    return Fernet(secret).decrypt((tmp_path / "ft_otp.key").read_bytes())
+def raises(error: BaseException) -> Callable[..., str]:
+    def fake(name: str, details: str = "") -> str:
+        raise error
+
+    return fake
 
 
-Capture = pytest.CaptureFixture[str]
+@pytest.fixture
+def hex_file(tmp_path: Path) -> Path:
+    return write_hex(tmp_path / "key.hex", VALID_HEX + "\n")
 
 
-# ---- T8: -g (FR-9, FR-11, FR-12, FR-14, FR-32, FR-33, NFR-1, NFR-3) -------------
+def stored_seed(seed_path: Path, env_path: Path) -> bytes:
+    value = env_path.read_text().strip().partition("=")[2]
+    return Fernet(value).decrypt(seed_path.read_bytes())
 
 
-def test_store_new_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture) -> None:
-    shown = stub(monkeypatch, interactive=True)
-    assert app.main(["-g", str(key_file(tmp_path))]) == 0
+# --- -g: store_key --------------------------------------------------------
+
+
+def test_store_key_success(
+    hex_file: Path, seed_path: Path, env_path: Path, capsys, monkeypatch
+) -> None:
+    monkeypatch.setattr(app, "run_menu", menu_must_not_run)
+    assert app.store_key(hex_file) == 0
     out, err = capsys.readouterr()
-    assert "stored" in out and "clear text" in out
+    assert out == f"Key stored in {seed_path}.\n"
     assert err == ""
-    assert shown == []
-    assert stored_seed(tmp_path) == SEED
+    assert stored_seed(seed_path, env_path) == bytes.fromhex(VALID_HEX)
 
 
-def test_store_writes_in_current_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("zz", "only hexadecimal characters"),
+        ("abc", "even number of characters"),
+        ("ab" * 10, "between 64 and 1024"),
+    ],
+)
+def test_store_key_invalid_key_creates_nothing(
+    tmp_path: Path, seed_path: Path, env_path: Path, capsys, content, message
 ) -> None:
-    work = tmp_path / "work"
-    work.mkdir()
-    monkeypatch.chdir(work)
-    stub(monkeypatch, interactive=True)
-    assert app.main(["-g", str(key_file(tmp_path))]) == 0
-    assert (work / "ft_otp.key").exists()
-    assert (tmp_path / ".env").exists()
-
-
-def test_existing_key_without_terminal_is_kept(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
-) -> None:
-    (tmp_path / "ft_otp.key").write_bytes(b"old")
-    shown = stub(monkeypatch, interactive=False)
-    assert app.main(["-g", str(key_file(tmp_path))]) == 1
+    path = write_hex(tmp_path / "key.hex", content)
+    assert app.store_key(path) == 1
     out, err = capsys.readouterr()
-    assert "already exists" in err
-    assert shown == []
-    assert (tmp_path / "ft_otp.key").read_bytes() == b"old"
-
-
-def test_existing_key_kept_when_user_chooses_keep(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
-) -> None:
-    (tmp_path / "ft_otp.key").write_bytes(b"old")
-    shown = stub(monkeypatch, interactive=True, choices=[KEEP])
-    assert app.main(["-g", str(key_file(tmp_path))]) == 0
-    out, _ = capsys.readouterr()
-    assert "already exists" in out
-    assert [name for name, _ in shown] == ["key_exists"]
-    assert (tmp_path / "ft_otp.key").read_bytes() == b"old"
-
-
-def test_existing_key_replaced_when_user_confirms(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
-) -> None:
-    (tmp_path / "ft_otp.key").write_bytes(b"old")
-    stub(monkeypatch, interactive=True, choices=[REPLACE])
-    assert app.main(["-g", str(key_file(tmp_path))]) == 0
-    out, _ = capsys.readouterr()
-    assert "stored" in out
-    assert stored_seed(tmp_path) == SEED
-
-
-def test_invalid_key_is_reported_without_menu(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
-) -> None:
-    (tmp_path / "ft_otp.key").write_bytes(b"old")
-    shown = stub(monkeypatch, interactive=True, choices=[REPLACE])
-    assert app.main(["-g", str(key_file(tmp_path, "not hex"))]) == 1
-    out, err = capsys.readouterr()
-    assert err.startswith("ft_otp: error:") and "hexadecimal" in err
     assert out == ""
-    assert shown == []
+    assert err.startswith(f"ft_otp: error: {path}: ")
+    assert message in err
+    assert not seed_path.exists() and not env_path.exists()
 
 
-def test_missing_key_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture) -> None:
-    stub(monkeypatch, interactive=True)
-    assert app.main(["-g", str(tmp_path / "missing.hex")]) == 1
-    assert "not found" in capsys.readouterr().err
+def test_store_key_missing_file(tmp_path: Path, env_path: Path, capsys) -> None:
+    assert app.store_key(tmp_path / "nope.hex") == 1
+    assert capsys.readouterr().err == (
+        f"ft_otp: error: {tmp_path / 'nope.hex'}: file not found.\n"
+    )
+    assert not env_path.exists()
 
 
-@pytest.mark.parametrize("debug", [[], ["--debug"]])
-def test_output_never_contains_seed_or_secret(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture, debug: list[str]
+def test_store_key_input_too_large_creates_nothing(
+    tmp_path: Path, seed_path: Path, env_path: Path, capsys
 ) -> None:
-    (tmp_path / "ft_otp.key").write_bytes(b"old")
-    stub(monkeypatch, interactive=True, choices=[REPLACE])
-    assert app.main(["-g", str(key_file(tmp_path)), *debug]) == 0
-    out, err = capsys.readouterr()
-    secret = check_secret(tmp_path / ".env").decode()
-    for text in (out, err):
-        assert HEX_64 not in text.lower()
-        assert secret not in text
+    path = write_hex(tmp_path / "key.hex", "ab" * 600)
+    assert app.store_key(path) == 1
+    assert "too large" in capsys.readouterr().err
+    assert not seed_path.exists() and not env_path.exists()
 
 
-def test_is_interactive_needs_both_stdin_and_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Stream:
-        def __init__(self, tty: bool) -> None:
-            self.tty = tty
-
-        def isatty(self) -> bool:
-            return self.tty
-
-    checks: list[tuple[bool, bool, bool]] = [
-        (True, True, True),
-        (True, False, False),
-        (False, True, False),
-    ]
-    for stdin, stdout, expected in checks:
-        monkeypatch.setattr(app.sys, "stdin", Stream(stdin))
-        monkeypatch.setattr(app.sys, "stdout", Stream(stdout))
-        assert app.is_interactive() is expected
-    monkeypatch.undo()
-
-
-# ---- T9: --reset (FR-35 to FR-40, FR-44, FR-45, FR-48, FR-49) ------------------
-
-
-def both_files(tmp_path: Path) -> None:
-    (tmp_path / "ft_otp.key").write_bytes(b"old")
-    create_secret(tmp_path / ".env")
-
-
-@pytest.mark.parametrize("with_files", [True, False])
-def test_reset_needs_terminal_first(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture, with_files: bool
+def test_store_key_existing_key_kept(
+    hex_file: Path, seed_path: Path, env_path: Path, capsys, monkeypatch
 ) -> None:
-    if with_files:
-        both_files(tmp_path)
-    shown = stub(monkeypatch, interactive=False)
-    assert app.main(["--reset"]) == 1
+    seed_path.write_bytes(b"old token")
+    fake = answer(KEEP)
+    monkeypatch.setattr(app, "run_menu", fake)
+    assert app.store_key(hex_file) == 0
+    assert fake.asked == ["key_exists"]
+    assert capsys.readouterr().out == f"{seed_path}: already exists and was kept.\n"
+    assert seed_path.read_bytes() == b"old token"
+    assert not env_path.exists()
+
+
+def test_store_key_existing_key_replaced(
+    hex_file: Path, seed_path: Path, env_path: Path, capsys, monkeypatch
+) -> None:
+    seed_path.write_bytes(b"old token")
+    monkeypatch.setattr(app, "run_menu", answer(REPLACE))
+    assert app.store_key(hex_file) == 0
+    assert capsys.readouterr().out == f"Key stored in {seed_path}.\n"
+    assert stored_seed(seed_path, env_path) == bytes.fromhex(VALID_HEX)
+
+
+def test_store_key_invalid_input_is_reported_before_the_menu(
+    tmp_path: Path, seed_path: Path, monkeypatch
+) -> None:
+    seed_path.write_bytes(b"old token")
+    monkeypatch.setattr(app, "run_menu", menu_must_not_run)
+    assert app.store_key(write_hex(tmp_path / "key.hex", "zz")) == 1
+
+
+def test_store_key_without_a_terminal(
+    hex_file: Path, seed_path: Path, capsys, monkeypatch
+) -> None:
+    seed_path.write_bytes(b"old token")
+    monkeypatch.setattr(
+        app,
+        "run_menu",
+        raises(NotInteractive("Running the menu needs an interactive terminal")),
+    )
+    assert app.store_key(hex_file) == 1
     assert "interactive terminal" in capsys.readouterr().err
-    assert shown == []
-    assert (tmp_path / ".env").exists() is with_files
+    assert seed_path.read_bytes() == b"old token"
 
 
-def test_reset_nothing_to_reset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+def test_store_key_terminal_too_small(
+    hex_file: Path, seed_path: Path, capsys, monkeypatch
 ) -> None:
-    shown = stub(monkeypatch, interactive=True)
-    assert app.main(["--reset"]) == 0
-    assert "nothing to reset" in capsys.readouterr().out.lower()
-    assert shown == []
+    seed_path.write_bytes(b"old token")
+    monkeypatch.setattr(app, "run_menu", raises(curses.error("addwstr() failed")))
+    assert app.store_key(hex_file) == 1
+    assert capsys.readouterr().err == f"ft_otp: error: {app.MENU_TOO_SMALL}\n"
+    assert seed_path.read_bytes() == b"old token"
 
 
-@pytest.mark.parametrize("choices", [[CANCEL], [ERASE, NO]], ids=["menu", "are-you-sure"])
-def test_reset_cancelled_erases_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture, choices: list[str]
+def test_store_key_stored_key_is_a_directory(
+    hex_file: Path, seed_path: Path, capsys
 ) -> None:
-    both_files(tmp_path)
-    shown = stub(monkeypatch, interactive=True, choices=choices)
-    assert app.main(["--reset"]) == 0
-    assert "cancelled" in capsys.readouterr().out.lower()
-    assert len(shown) == len(choices)
-    assert (tmp_path / "ft_otp.key").exists() and (tmp_path / ".env").exists()
+    seed_path.mkdir()
+    assert app.store_key(hex_file) == 1
+    assert "not a regular file" in capsys.readouterr().err
 
 
-def test_reset_menu_details_list_files_and_warn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_store_key_unusable_secret(
+    hex_file: Path, seed_path: Path, env_path: Path, capsys
 ) -> None:
-    (tmp_path / "ft_otp.key").mkdir()
-    create_secret(tmp_path / ".env")
-    shown = stub(monkeypatch, interactive=True, choices=[CANCEL])
-    app.main(["--reset"])
-    name, details = shown[0]
-    assert name == "reset"
-    assert str(tmp_path / ".env") in details
-    assert str(tmp_path / "ft_otp.key") in details
-    assert "permanently unusable" in details
-    assert "directories are never erased" in details.lower()
-    assert "manually" in details
+    env_path.write_text("garbage\n")
+    env_path.chmod(0o600)
+    assert app.store_key(hex_file) == 1
+    assert "does not contain a usable secret" in capsys.readouterr().err
+    assert not seed_path.exists()
 
 
-def test_reset_confirmed_erases_both(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+def test_store_key_never_prints_the_key(
+    hex_file: Path, env_path: Path, capsys
 ) -> None:
-    both_files(tmp_path)
-    shown = stub(monkeypatch, interactive=True, choices=[ERASE, YES])
-    assert app.main(["--reset"]) == 0
+    app.store_key(hex_file)
+    secret_value = env_path.read_text().partition("=")[2].strip()
     out, err = capsys.readouterr()
-    assert [name for name, _ in shown] == ["reset", "confirm"]
-    assert out.count("erased") == 2 and err == ""
-    assert not (tmp_path / "ft_otp.key").exists()
-    assert not (tmp_path / ".env").exists()
+    for text in (out, err):
+        assert VALID_HEX not in text and secret_value not in text
 
 
-def test_reset_reports_absent_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
-) -> None:
-    create_secret(tmp_path / ".env")
-    stub(monkeypatch, interactive=True, choices=[ERASE, YES])
-    assert app.main(["--reset"]) == 0
-    out, _ = capsys.readouterr()
-    assert "already absent" in out
-    assert not (tmp_path / ".env").exists()
+# --- --reset ----------------------------------------------------------------
 
 
-def test_reset_directory_is_reported_and_other_erased(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
-) -> None:
-    (tmp_path / "ft_otp.key").mkdir()
-    create_secret(tmp_path / ".env")
-    stub(monkeypatch, interactive=True, choices=[ERASE, YES])
-    assert app.main(["--reset"]) == 1
-    out, err = capsys.readouterr()
-    assert "manually" in err
-    assert (tmp_path / "ft_otp.key").is_dir()
-    assert not (tmp_path / ".env").exists()
-
-
-def test_reset_erase_failure_is_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
-) -> None:
-    both_files(tmp_path)
-    stub(monkeypatch, interactive=True, choices=[ERASE, YES])
-    real_unlink = os.unlink
-
-    def unlink(path: object, *args: object, **kwargs: object) -> None:
-        if Path(path).name == "ft_otp.key":
-            raise PermissionError(13, "Permission denied")
-        real_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "unlink", unlink)
-    result = app.main(["--reset"])
-    monkeypatch.setattr(os, "unlink", real_unlink)
-    assert result == 1
-    assert "Permission denied" in capsys.readouterr().err
-    assert not (tmp_path / ".env").exists()
-
-
-# ---- Fix 1 (VERIFICATION.md): a menu that cannot be drawn (constitution 6) -----
-
-
-def failing_menu(monkeypatch: pytest.MonkeyPatch, fail_on: str, choices: list[str]) -> None:
-    """Stub run_menu so the menu `fail_on` raises curses.error (terminal too small)."""
-    answers = list(choices)
-
-    def run_menu(name: str, details: str = "") -> str:
-        if name == fail_on:
-            raise curses.error("addwstr() returned ERR")
-        return answers.pop(0)
-
+@pytest.fixture
+def interactive(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app, "is_interactive", lambda: True)
-    monkeypatch.setattr(app, "run_menu", run_menu)
 
 
-def test_store_menu_too_small_is_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Capture
+@pytest.fixture
+def both_files(seed_path: Path, env_path: Path) -> None:
+    seed_path.write_bytes(b"token")
+    env_path.write_text("secret")
+
+
+def test_reset_needs_a_terminal(both_files, seed_path, capsys, monkeypatch) -> None:
+    monkeypatch.setattr(app, "is_interactive", lambda: False)
+    monkeypatch.setattr(app, "run_menu", menu_must_not_run)
+    assert app.reset() == 1
+    assert "needs an interactive terminal" in capsys.readouterr().err
+    assert seed_path.exists()
+
+
+def test_reset_nothing_to_erase(interactive, capsys, monkeypatch) -> None:
+    monkeypatch.setattr(app, "run_menu", menu_must_not_run)
+    assert app.reset() == 0
+    assert capsys.readouterr().out == "Nothing to reset: neither file exists.\n"
+
+
+@pytest.mark.parametrize("choices", [(CANCEL,), (ERASE, NO)])
+def test_reset_cancelled(
+    interactive, both_files, seed_path, env_path, capsys, monkeypatch, choices
 ) -> None:
-    (tmp_path / "ft_otp.key").write_bytes(b"old")
-    failing_menu(monkeypatch, "key_exists", [])
-    assert app.main(["-g", str(key_file(tmp_path))]) == 1
-    out, err = capsys.readouterr()
-    assert err.startswith("ft_otp: error:") and "too small" in err
-    assert (tmp_path / "ft_otp.key").read_bytes() == b"old"
+    monkeypatch.setattr(app, "run_menu", answer(*choices))
+    assert app.reset() == 0
+    assert "nothing was erased" in capsys.readouterr().out
+    assert seed_path.exists() and env_path.exists()
 
 
-@pytest.mark.parametrize(("fail_on", "choices"), [("reset", []), ("confirm", [ERASE])])
-def test_reset_menu_too_small_is_reported(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: Capture,
-    fail_on: str,
-    choices: list[str],
+def test_reset_erases_after_confirmation(
+    interactive, both_files, seed_path, env_path, capsys, monkeypatch
 ) -> None:
-    both_files(tmp_path)
-    failing_menu(monkeypatch, fail_on, choices)
-    assert app.main(["--reset"]) == 1
+    fake = answer(ERASE, YES)
+    monkeypatch.setattr(app, "run_menu", fake)
+    assert app.reset() == 0
+    assert fake.asked == ["reset", "confirm"]
+    assert capsys.readouterr().out == (
+        f"{seed_path}: erased.\n{env_path}: erased.\n"
+    )
+    assert not seed_path.exists() and not env_path.exists()
+
+
+def test_reset_one_file_already_absent(
+    interactive, env_path, seed_path, capsys, monkeypatch
+) -> None:
+    env_path.write_text("secret")
+    monkeypatch.setattr(app, "run_menu", answer(ERASE, YES))
+    assert app.reset() == 0
+    assert capsys.readouterr().out == (
+        f"{seed_path}: already absent.\n{env_path}: erased.\n"
+    )
+
+
+def test_reset_directory_is_reported_and_fails(
+    interactive, seed_path, env_path, capsys, monkeypatch
+) -> None:
+    seed_path.mkdir()
+    env_path.write_text("secret")
+    monkeypatch.setattr(app, "run_menu", answer(ERASE, YES))
+    assert app.reset() == 1
     out, err = capsys.readouterr()
-    assert err.startswith("ft_otp: error:") and "too small" in err
-    assert (tmp_path / "ft_otp.key").exists() and (tmp_path / ".env").exists()
+    assert "is a directory and was not erased" in err
+    assert f"{env_path}: erased." in out
+    assert seed_path.is_dir()
+
+
+def test_reset_terminal_too_small(
+    interactive, both_files, seed_path, capsys, monkeypatch
+) -> None:
+    monkeypatch.setattr(app, "run_menu", raises(curses.error("too small")))
+    assert app.reset() == 1
+    assert app.MENU_TOO_SMALL in capsys.readouterr().err
+    assert seed_path.exists()
+
+
+def test_reset_details_lists_files_and_directories(
+    seed_path: Path, env_path: Path
+) -> None:
+    text = app.reset_details(
+        {seed_path: PathKind.DIRECTORY, env_path: PathKind.ABSENT}
+    )
+    assert text.startswith(f"Existing files:\n- {seed_path}\n\n")
+    assert f"- {env_path}" not in text  # absent files are not listed
+    assert "permanently unusable" in text
+    assert f"{seed_path} is a directory: it will not be erased" in text
+    assert text.endswith("\n\n")
+
+
+def test_reset_details_lists_one_file_per_line(
+    seed_path: Path, env_path: Path
+) -> None:
+    text = app.reset_details(
+        {seed_path: PathKind.OTHER, env_path: PathKind.OTHER}
+    )
+    assert text.startswith(
+        f"Existing files:\n- {seed_path}\n- {env_path}\n\nThe reset erases"
+    )
+    assert "is a directory" not in text
+
+
+# --- main -------------------------------------------------------------------
+
+
+def test_main_dispatches_g(monkeypatch) -> None:
+    called = []
+    monkeypatch.setattr(app, "store_key", lambda path: called.append(path) or 7)
+    assert app.main(["-g", "key.hex"]) == 7
+    assert called == [Path("key.hex")]
+
+
+def test_main_dispatches_reset(monkeypatch) -> None:
+    monkeypatch.setattr(app, "reset", lambda: 5)
+    assert app.main(["--reset"]) == 5
+
+
+def test_main_dispatches_tests(monkeypatch) -> None:
+    monkeypatch.setattr(app, "run_tests", lambda: 3)
+    assert app.main(["-t"]) == 3
+
+
+def test_main_g_end_to_end(
+    hex_file: Path, seed_path: Path, env_path: Path, capsys
+) -> None:
+    assert app.main(["-g", str(hex_file)]) == 0
+    assert stored_seed(seed_path, env_path) == bytes.fromhex(VALID_HEX)

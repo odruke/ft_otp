@@ -1,6 +1,7 @@
 """Command-line argument parsing."""
 
 import argparse
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -64,8 +65,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_arguments(argv: Sequence[str] | None = None) -> Options:
-    """Parse argv (defaults to sys.argv[1:]) into an Options object."""
-    args = build_parser().parse_args(argv)
+    """Parse argv (defaults to sys.argv[1:]) into an Options object.
+
+    With no arguments at all, only the usage line is shown (exit code 2).
+    """
+    parser = build_parser()
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv:
+        parser.print_usage(sys.stderr)
+        parser.exit(2)
+    args = parser.parse_args(argv)
     return Options(
         key_to_store=args.generate,
         key_file=args.key,

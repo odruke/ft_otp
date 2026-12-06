@@ -3,10 +3,35 @@ import pytest
 from ft_otp.cli import parse_arguments
 
 
-def test_no_action_is_an_error() -> None:
+def test_no_arguments_shows_only_the_usage(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     with pytest.raises(SystemExit) as excinfo:
         parse_arguments([])
     assert excinfo.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("usage: ft_otp ")
+    assert "error" not in err
+    assert len(err.splitlines()) == 1
+
+
+def test_no_arguments_from_the_command_line(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.argv", ["ft_otp"])
+    with pytest.raises(SystemExit):
+        parse_arguments()
+    assert "error" not in capsys.readouterr().err
+
+
+def test_debug_without_an_action_is_still_an_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        parse_arguments(["--debug"])
+    assert excinfo.value.code == 2
+    assert "error: one of the arguments" in capsys.readouterr().err
 
 
 def test_two_actions_are_an_error() -> None:

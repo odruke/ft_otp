@@ -43,3 +43,10 @@ class UnsafePermissionsError(KeyManagerError):
 
 class DecryptionError(KeyManagerError):
     """The stored key cannot be decrypted with the current secret."""
+
+
+class NotInteractive(KeyManagerError):
+    """The CLI menu needs an interactive terminal to run"""
+
+class InvalidFile(KeyManagerError):
+    """The file is not a regular file"""

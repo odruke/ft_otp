@@ -9,6 +9,7 @@ import pytest
 
 from ft_otp import menu
 from ft_otp.constants import CANCEL, ERASE, KEEP, MENUS, NO, REPLACE, YES
+from ft_otp.errors import NotInteractive
 
 
 class FakeScreen:
@@ -30,6 +31,7 @@ class FakeScreen:
 
 def run_with_keys(monkeypatch: pytest.MonkeyPatch, keys: list[int]) -> FakeScreen:
     screen = FakeScreen(keys)
+    monkeypatch.setattr(menu, "is_interactive", lambda: True)
     monkeypatch.setattr(curses, "wrapper", lambda func, *args: func(screen, *args))
     return screen
 
@@ -62,3 +64,53 @@ def test_run_menu_without_details(monkeypatch: pytest.MonkeyPatch) -> None:
     screen = run_with_keys(monkeypatch, [curses.KEY_DOWN, 10])
     assert menu.run_menu("key_exists") == REPLACE
     assert screen.text.startswith(MENUS["key_exists"][0])
+
+
+def test_run_menu_up_arrow_wraps_to_the_last_option(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_with_keys(monkeypatch, [curses.KEY_UP, 13])
+    assert menu.run_menu("confirm") == YES
+
+
+def test_run_menu_ignores_other_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_with_keys(monkeypatch, [ord("x"), curses.KEY_DOWN, curses.KEY_ENTER])
+    assert menu.run_menu("confirm") == YES
+
+
+def test_run_menu_marks_the_selected_option(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = run_with_keys(monkeypatch, [10])
+    menu.run_menu("confirm")
+    assert f"> {NO}\n" in screen.text and f"  {YES}\n" in screen.text
+
+
+def test_run_menu_needs_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(menu, "is_interactive", lambda: False)
+
+    def no_curses(*args: object) -> None:
+        raise AssertionError("curses started")
+
+    monkeypatch.setattr(curses, "wrapper", no_curses)
+    with pytest.raises(NotInteractive, match="interactive terminal"):
+        menu.run_menu("confirm")
+
+
+@pytest.mark.parametrize(
+    ("stdin", "stdout", "expected"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_is_interactive_needs_stdin_and_stdout(
+    monkeypatch: pytest.MonkeyPatch, stdin: bool, stdout: bool, expected: bool
+) -> None:
+    class Stream:
+        def __init__(self, tty: bool) -> None:
+            self.tty = tty
+
+        def isatty(self) -> bool:
+            return self.tty
+
+    monkeypatch.setattr(menu.sys, "stdin", Stream(stdin))
+    monkeypatch.setattr(menu.sys, "stdout", Stream(stdout))
+    assert menu.is_interactive() is expected

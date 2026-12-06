@@ -1,50 +1,24 @@
 """Secret file (.env) holding the Fernet key that encrypts ft_otp.key.
 
-UI-agnostic: returns values or raises SecretError, never prints or prompts.
+UI-agnostic: returns values or raises SecretError.
 Messages never contain the secret.
 """
 
 import os
-import stat
 from pathlib import Path
 
 from cryptography.fernet import Fernet
 
 from ft_otp.errors import SecretError
+from ft_otp.constants import PROJECT_ROOT
+from ft_otp.file_validation import validate_file, NOT_REGULAR
 
 ENV_VAR = "FT_OTP_SECRET"
+ENV = ".env"
+ENV_PATH = PROJECT_ROOT / ENV
 
 
-def read_env_file(path: Path) -> dict[str, str]:
-    """Parse simple KEY=VALUE lines, ignoring blanks and comments."""
-    values = {}
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith('#') and '=' in line:
-            name, _, value = line.partition('=')
-            values[name.strip()] = value.strip()
-    return values
-
-
-_LOST_KEYS = (
-    "Every stored key file encrypted with the old secret, including this "
-    "one, is permanently unusable: store the key again with -g from your "
-    "own hexadecimal key file, because a stored key cannot be recovered "
-    "without that file."
-)
-
-
-def _usable_secret(path: Path) -> bytes | None:
-    """Return the valid Fernet key in .env, or None if it is unusable."""
-    try:
-        value = read_env_file(path).get(ENV_VAR)
-        Fernet(value)
-    except (OSError, UnicodeDecodeError, ValueError, TypeError):
-        return None
-    return value.encode()
-
-
-def create_secret(path: Path) -> bytes:
+def _create_secret(path: Path) -> bytes:
     """Create .env with a new random key. Fails if the file already exists."""
     secret = Fernet.generate_key()
     try:
@@ -57,86 +31,43 @@ def create_secret(path: Path) -> bytes:
         ) from None
     return secret
 
+def _read_env_file(path: Path) -> dict[str, str]:
+    """Parse simple KEY=VALUE lines, ignoring blanks and comments."""
+    values: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith('#') and '=' in line:
+            name, _, value = line.partition('=')
+            values[name.strip()] = value.strip()
+    return values
 
-def check_secret(path: Path) -> bytes | None:
-    """Return the secret in .env, or None if .env does not exist.
-
-    Checks, in this order: regular file, owner-only permissions, usable key.
-    """
+def _get_secret_value(path: Path) -> bytes | None:
+    """Return the valid Fernet key in .env, or None if it is unusable."""
     try:
-        info = os.lstat(path)
-    except FileNotFoundError:
+        value = _read_env_file(path).get(ENV_VAR)
+        if value is None:
+            return None
+        Fernet(str(value))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
         return None
-    if not stat.S_ISREG(info.st_mode):
-        raise SecretError(
-            f"{path}: the secret file is not a regular file. "
-            "Remove it, or run ft_otp --reset "
-            "(if it is a directory, you must remove it manually)."
-        )
-    if stat.S_IMODE(info.st_mode) & 0o077:
-        raise SecretError(
-            f"{path}: the secret file can be accessed by other users, who "
-            "could decrypt your stored keys. Run chmod 600 on it, or run "
-            "ft_otp --reset."
-        )
-    value = _usable_secret(path)
-    if value is None:
-        raise SecretError(
-            f"{path}: the secret file does not contain a usable secret, so "
-            "no key can be stored or read with it. Run ft_otp --reset."
-        )
-    return value
+    return value.encode()
 
-
-def load_secret(path: Path) -> bytes:
-    """Return the secret in .env for loading a stored key (spec 002).
-
-    Never returns None and never creates, changes or deletes .env.
-    """
+def load_secret() -> bytes:
+    """Return the Fernet key stored in .env, creating .env the first time."""
     try:
-        info = os.lstat(path)
+        os.lstat(ENV_PATH)
     except FileNotFoundError:
+        _create_secret(ENV_PATH)  # raises SecretError with the real cause
+    except OSError as e:
         raise SecretError(
-            f"{path}: the secret file is missing, so the stored key cannot "
-            "be decrypted. Store the key again with ft_otp -g. " + _LOST_KEYS
+            f"{ENV_PATH}: cannot access the secret file: {e.strerror}."
         ) from None
-    fallback = (
-        "As a fallback, if the original secret no longer exists, store the "
-        "key again with ft_otp -g. " + _LOST_KEYS
-    )
-    if stat.S_ISLNK(info.st_mode):
-        raise SecretError(
-            f"{path}: the secret file is a symbolic link, not a regular "
-            "file. Replace it with the regular file it points to, holding "
-            "the secret, with mode 0600. " + fallback
-        )
-    if stat.S_ISDIR(info.st_mode):
-        raise SecretError(
-            f"{path}: the secret file is a directory, not a regular file. "
-            "You must fix it manually. " + fallback
-        )
-    if not stat.S_ISREG(info.st_mode):
-        raise SecretError(
-            f"{path}: the secret file is not a regular file. You must "
-            "remove it and store the key again with ft_otp -g. " + _LOST_KEYS
-        )
-    mode = stat.S_IMODE(info.st_mode)
-    if mode != 0o600:
-        danger = ""
-        if mode & 0o077:
-            danger = (
-                ", so other users could read the secret and decrypt your "
-                "stored keys"
-            )
-        raise SecretError(
-            f"{path}: the secret file has mode {mode:04o}, not 0600"
-            f"{danger}. Run chmod 600 on it."
-        )
-    value = _usable_secret(path)
+    validate_file(ENV_PATH, NOT_REGULAR)
+    value = _get_secret_value(ENV_PATH)
     if value is None:
         raise SecretError(
-            f"{path}: the secret file does not contain a usable secret, so "
-            "no key can be stored or read with it. Run ft_otp --reset. "
-            + _LOST_KEYS
+            NOT_REGULAR.format(
+                path=ENV_PATH, cause="does not contain a usable secret"
+            )
         )
     return value
