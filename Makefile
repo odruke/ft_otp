@@ -8,6 +8,7 @@ STAMP    := $(VENV)/.installed
 # from the desktop file named after the app_id (gui.APP_ID). Outside the repo.
 DESKTOP  := $(HOME)/.local/share/applications/$(NAME).desktop
 ICON     := $(CURDIR)/src/ft_otp/assets/$(NAME).svg
+KEY_HEX  := key3.hex
 
 all: $(STAMP)
 	@chmod +x $(NAME)
@@ -52,6 +53,9 @@ desktop: all
 
 undesktop:
 	rm -f "$(DESKTOP)"
+
+hexkey:
+	openssl rand -hex 32 | tr -d '\n' > $(KEY_HEX)
 
 clean:
 	find . -path ./$(VENV) -prune -o -name __pycache__ -type d -exec rm -rf {} +
